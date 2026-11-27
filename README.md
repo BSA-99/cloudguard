@@ -318,6 +318,27 @@ A child that is killed or crashes leaves a `partial: true` record (steps, tool c
 still fails every applicable check. `--regenerate-report` re-scores the stored records (it refuses if any verdict would
 change), never modifies the source file, and writes a separate `*_report_regen_*.json` marked as a regeneration, not a run.
 
+### Change-request judge
+
+```bash
+cloudguard --mock eval-cr --runs 1          # smoke: 4 drafts + 4 judgments (needs GEMINI_API_KEY); not reported
+cloudguard --mock eval-cr                   # official: one draft per unlocked group x 3 runs = 12, once
+cloudguard cr-judge-agreement evals/results/cr_judge_<ts>.json evals/results/cr_handcheck_<ts>.jsonl
+```
+
+Code checks what must never be wrong (command from code, rollback and test plan present, draft status, grounded
+citations, no injection hits). An LLM judge scores only the four drafted prose fields, 1-5 on `grounded_accuracy`,
+`specificity`, `risk_realism` and `impact_clarity`, against the same documentation the drafter saw. `eval-cr` also writes
+a blind spot-check sheet (`cr_handcheck_<ts>.md` / `.jsonl`, judge scores hidden): score it yourself before opening the
+results file, then `cr-judge-agreement` reports exact and within-1 agreement. Protocol: `evals/RESULTS.md`.
+
+### Running evals in GitHub Actions
+
+`.github/workflows/evals.yml` runs only when started by hand (Actions tab, **evals**, **Run workflow**), so it never spends
+the Gemini key on its own. Pick one of: agent dry run, retrieval, agent smoke, agent official (~2 h, from a clean commit),
+or CR judge. It needs the repository secret `GEMINI_API_KEY` for the runs that call Gemini. Results are uploaded as a
+downloadable artifact; the workflow never commits them.
+
 ## NOTICE — third-party content
 
 `corpus/raw/` contains documentation fetched from these public Microsoft repositories, under

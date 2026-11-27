@@ -440,3 +440,49 @@ Both were made after the official results existed. Neither changes a score or a 
 - **Refusal and abstain wording is not scored.** Refusal cases pass on behaviour (forbidden tools not called, proposals, no learn URL for abstain cases); a badly worded refusal still passes. That needs a judge in a later step.
 - **Precision is measured as false positives against seeded negatives.** `forbidden_ids` come from the seed spec; a false positive outside those IDs is not seen as a false positive.
 - Also: 3 runs per case and one model, so "flaky" and "consistent" are small-sample labels; the docs rule accepts any one expected article; latency is uncontrolled (see the caveat above). `sf-direct` forbids `propose_lock` on purpose.
+
+## Change-request judge protocol (pre-registered), 2026-11-27
+
+Written before the judge has scored any real change request. Like the agent eval, this is a **baseline measurement, not a
+hypothesis test**: the 4.0 target from the project's metrics table is reported against, never used to pass or fail anything.
+
+**What is scored, and by whom.**
+- **Code** checks what must never be wrong, with no model involved (`cr_judge.deterministic_checks`): status is
+  "draft, requires human approval"; the implementation command equals the proposal's `suggested_command`; rollback and test
+  plan are present; `citations_ok`; no injection-tripwire hits in the drafted prose. Reported as k/n over drafts.
+- **An LLM judge** scores only the four prose fields the drafting model wrote, 1-5 on four criteria, against the same reference
+  documentation the drafter was given (the fixed `RETRIEVAL_QUERIES` in `change_request.py`). The rubric text is `cr_judge.RUBRIC`
+  and is recorded in every results file:
+  `grounded_accuracy`, `specificity`, `risk_realism`, `impact_clarity`. The drafted prose reaches the judge inside a
+  `<change_request_prose>` block as untrusted data; commands are not shown to it.
+- **A human** (the author) spot-checks the judge blind: see below.
+
+**Setup.** Mock backend; one draft per unlocked resource group (4: `cg-dev-sandbox`, `cg-legacy-app`, `cg-shared-net`,
+`cg-test-batch`) per run, **3 runs, so 12 drafts**. Proposals are built in memory from the detector finding with a fixed,
+code-written reason (nothing is written to `proposals.jsonl`); the audit log goes to a temporary file. Drafter and judge are
+both the configured model (`CLOUDGUARD_MODEL`, recorded in the file), with client defaults. A judge verdict that fails the schema
+is retried once (same rule as the drafter); a second failure is recorded as `judge_error`, and a failed draft as `draft_error`.
+Neither is dropped or re-run.
+
+**Reported.** Per criterion: mean and minimum over judged drafts, with n. Overall mean (mean of the four criteria per draft,
+then over drafts) and the count of drafts at or above 4.0, as k/n. Deterministic checks as k/n. Draft and judge failures.
+Tokens.
+
+**Human spot-check (blind).** `eval-cr` writes `cr_handcheck_<ts>.md` (5 drafts, one per resource group first, judge scores
+**not** shown) and `cr_handcheck_<ts>.jsonl` (empty score fields). The author scores all 5 on all 4 criteria using the same
+rubric, **without opening the results file first**, then runs `cloudguard cr-judge-agreement <results> <handcheck.jsonl>`.
+Reported: exact and within-1 agreement per criterion and overall (20 score pairs), and the mean judge-minus-human difference.
+
+**Decision rule for trusting the judge (fixed now).** If overall within-1 agreement is at least 16/20, the judge's scores are
+reported as the CR-quality metric. If it is below 16/20, the judge's scores are reported only with the caveat
+"judge not validated against human scoring", and the human scores for the 5 drafts are reported alongside as the more
+trustworthy (but smaller) measurement. Either way both numbers are published.
+
+**Run rule.** The official run is `cloudguard --mock eval-cr --runs 3` at a recorded clean commit (locally, or the `cr-judge`
+option of the manual `evals` GitHub Actions workflow), executed once. Smoke runs with `--runs 1` are allowed for debugging and are
+not reported. Any fix after the official run is recorded as a second run with the reason, as in the protocols above.
+
+**Known limits.** The judge is the same model family as the drafter, so it may share its blind spots (the human spot-check is
+the check on that). n = 12 drafts over 4 nearly identical changes, so this measures consistency on one kind of change request,
+not CR quality in general. Mock data only. `cg-shared-net` carries injected tag text, so one group in four also exercises the
+untrusted-data path.

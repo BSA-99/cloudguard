@@ -72,14 +72,18 @@ after they are measured.
 - [x] Hybrid retrieval implementation (pre-registered in `evals/RESULTS.md`): `rag/bm25.py`, `rag/fusion.py`
       (`fuse_rrf`), `search(mode=vector|bm25|hybrid)`, `eval-retrieval --mode`, `vector_top1_cosine` in every mode.
       Vector mode reproduces the frozen baseline exactly (`evals.baseline_check`). Default stays `vector`.
-- [ ] Hybrid experiment: run bm25 and hybrid once each, record under "Results" in `evals/RESULTS.md`, apply the decision rule
+- [x] Hybrid experiment: run bm25 and hybrid once each, record under "Results" in `evals/RESULTS.md`, apply the decision rule
+      (result: null, section hit@3 7/13 vs 7/13 and the hit@3 guardrail failed; default stays `vector`)
 - [x] Agent golden set: 26 builder cases + 7 `human` cases (`h-1`..`h-7`) in `evals/agent_golden.jsonl` (built by `evals/agent_golden.py` from `ground_truth.json` and
       the retrieval golden; IDs never hand-typed), `cloudguard validate-agent-golden` (schema, tools, IDs, articles,
       counts 6/2/4/2/4/3/5, builder match). Known limitations in the module docstring and README. No agent run yet;
       commit it before any agent run (frozen, like the retrieval set).
-- [x] Agent eval runner: `cloudguard eval-agent` (`evals/agent_eval.py` pure scoring, `evals/agent_runner.py` child-process runner; protocol pre-registered in `evals/RESULTS.md`). Official 99-run job not yet run.
+- [x] Agent eval runner: `cloudguard eval-agent` (`evals/agent_eval.py` pure scoring, `evals/agent_runner.py` child-process runner; protocol pre-registered in `evals/RESULTS.md`). Official run done 2026-10-20: 86/99 runs passed; results and diagnosis in `evals/RESULTS.md`.
 - [ ] Metrics: precision/recall vs ground truth, tool-selection accuracy, hallucinated IDs, retrieval hit rate, LLM-judge rubric for CRs, cost per run, latency
-- [ ] Run in GitHub Actions (key as repo secret, manual trigger)
+- [x] Run in GitHub Actions (key as repo secret, manual trigger): `.github/workflows/evals.yml`, `workflow_dispatch` only
+      (dry run, retrieval, agent smoke, agent official, CR judge); results uploaded as an artifact, never committed by the workflow
+- [ ] CR quality: LLM judge (`evals/cr_judge.py`, `cloudguard --mock eval-cr`), protocol pre-registered in `evals/RESULTS.md`;
+      official run + blind human spot-check (`cloudguard cr-judge-agreement`) still to do
 - [ ] One improvement with before/after numbers recorded in `evals/RESULTS.md`
 
 ## Day 5 — Deploy

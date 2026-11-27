@@ -13,6 +13,8 @@
   cloudguard eval-agent --regenerate-report RESULTS.json  # recompute a report from stored records (no API calls)
   cloudguard validate-agent-golden        # check evals/agent_golden.jsonl (schema, tools, IDs, articles, counts)
   cloudguard --mock draft-cr <proposal_id> # agent extra: draft a change request for a lock proposal (Markdown)
+  cloudguard --mock eval-cr [--runs 3]     # agent extra: draft + LLM-judge a CR per unlocked group (mock)
+  cloudguard cr-judge-agreement RESULTS.json HANDCHECK.jsonl  # your blind scores vs the judge's
 """
 
 from __future__ import annotations
@@ -215,6 +217,62 @@ def cmd_draft_cr(args: argparse.Namespace, backend, llm: LLMClient | None = None
     return 0  # warnings (ungrounded URLs, injection flags) are shown in the CR, not an exit code
 
 
+def cmd_eval_cr(args: argparse.Namespace, backend, *, draft_llm_factory=None, judge_llm_factory=None, retriever=None) -> int:
+    from cloudguard.evals import cr_judge
+
+    if draft_llm_factory is None or judge_llm_factory is None:
+        try:
+            GeminiClient()  # fail fast, before any work, if the key is missing
+        except RuntimeError as e:
+            sys.exit(str(e))
+        draft_llm_factory = draft_llm_factory or GeminiClient
+        judge_llm_factory = judge_llm_factory or GeminiClient
+    retriever = retriever or (lambda query, k: rag_index.search_default(query, k=k))
+    model = str(getattr(judge_llm_factory(), "model", "unknown"))
+
+    print(f"change-request judge: {args.runs} run(s) per unlocked resource group, model {model}")
+    records = cr_judge.run_cr_eval(backend, draft_llm_factory=draft_llm_factory, judge_llm_factory=judge_llm_factory,
+                                   retriever=retriever, runs=args.runs, delay_s=args.delay)
+    commit, dirty = agent_runner.git_state()
+    payload = agent_runner.redact(cr_judge.results_payload(records, model=model, runs=args.runs,
+                                                           git_commit=commit, git_dirty=dirty),
+                                  [os.environ.get("GEMINI_API_KEY", "")])
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    args.results_dir.mkdir(parents=True, exist_ok=True)
+    out = args.results_dir / f"cr_judge_{stamp}.json"
+    out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    picked = cr_judge.write_handcheck(payload["records"], args.results_dir / f"cr_handcheck_{stamp}.jsonl",
+                                      args.results_dir / f"cr_handcheck_{stamp}.md", n=args.handcheck)
+
+    summary = payload["summary"]
+    print(f"\njudged {summary['drafts_judged']}/{summary['drafts_attempted']} drafts "
+          f"(draft failures {summary['draft_failures']}, judge failures {summary['judge_failures']})")
+    for c, v in summary["per_criterion"].items():
+        print(f"  {c:18} mean {v['mean']}  min {v['min']}  (n={v['n']})")
+    print(f"overall mean {summary['overall_mean']} (target {summary['target_mean']}); "
+          f"drafts at/above target {summary['drafts_at_or_above_target']}")
+    print("deterministic checks: " + ", ".join(f"{k} {v}" for k, v in summary["deterministic_checks"].items()))
+    print(f"tokens: {summary['tokens']}")
+    print(f"wrote {out}")
+    print(f"human spot-check ({len(picked)} drafts, judge scores hidden): cr_handcheck_{stamp}.md / .jsonl")
+    return 0
+
+
+def cmd_cr_judge_agreement(args: argparse.Namespace) -> int:
+    from cloudguard.evals import cr_judge
+
+    results = json.loads(args.results.read_text(encoding="utf-8"))
+    human = [json.loads(line) for line in args.human.read_text(encoding="utf-8").splitlines() if line.strip()]
+    try:
+        report = cr_judge.agreement(results, human)
+    except ValueError as e:
+        print(f"cannot compute agreement: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def cmd_build_index(args: argparse.Namespace) -> int:
     from cloudguard.rag.embed import FastEmbedder
     from cloudguard.rag.index import build_index
@@ -379,6 +437,16 @@ def main(argv: list[str] | None = None, llm: LLMClient | None = None) -> int:
     ea.add_argument("--index-dir", type=Path, default=rag_index.DEFAULT_INDEX_DIR)
     ea.add_argument("--results-dir", type=Path, default=agent_runner.DEFAULT_RESULTS_DIR)
 
+    ec = sub.add_parser("eval-cr", help="draft a change request per unlocked group (mock) and score it with the LLM judge")
+    ec.add_argument("--runs", type=int, default=3, help="drafts per resource group (default 3)")
+    ec.add_argument("--delay", type=float, default=1.0, help="seconds to sleep between drafts (rate limits)")
+    ec.add_argument("--handcheck", type=int, default=5, help="how many drafts to put in the blind human spot-check")
+    ec.add_argument("--results-dir", type=Path, default=agent_runner.DEFAULT_RESULTS_DIR)
+
+    ja = sub.add_parser("cr-judge-agreement", help="compare your blind spot-check scores with the judge's")
+    ja.add_argument("results", type=Path, help="evals/results/cr_judge_<ts>.json")
+    ja.add_argument("human", type=Path, help="the filled cr_handcheck_<ts>.jsonl")
+
     vg = sub.add_parser("validate-agent-golden", help="check evals/agent_golden.jsonl against the ground truth, tools and corpus")
     vg.add_argument("--golden", type=Path, default=agent_golden.DEFAULT_GOLDEN_PATH)
     vg.add_argument("--ground-truth", type=Path, default=agent_golden.DEFAULT_GROUND_TRUTH_PATH)
@@ -392,6 +460,9 @@ def main(argv: list[str] | None = None, llm: LLMClient | None = None) -> int:
 
     if args.cmd == "eval-agent":
         return agent_runner.cmd_eval_agent(args)
+
+    if args.cmd == "cr-judge-agreement":
+        return cmd_cr_judge_agreement(args)
 
     if args.cmd == "llm-ping":
         return cmd_llm_ping()
@@ -417,6 +488,9 @@ def main(argv: list[str] | None = None, llm: LLMClient | None = None) -> int:
 
     if args.cmd == "draft-cr":
         return cmd_draft_cr(args, backend, llm=llm)
+
+    if args.cmd == "eval-cr":
+        return cmd_eval_cr(args, backend)
 
     if args.cmd == "tool":
         kwargs = dict(a.split("=", 1) for a in args.arg)

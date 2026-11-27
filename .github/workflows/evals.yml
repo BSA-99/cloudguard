@@ -1,0 +1,85 @@
+name: evals
+
+# Manual only: nothing here runs on push, so the Gemini key is never spent unless you press
+# "Run workflow" (Actions tab -> evals -> Run workflow). Results are uploaded as a downloadable
+# artifact; they are never committed by the workflow. You review them and commit them yourself.
+on:
+  workflow_dispatch:
+    inputs:
+      eval:
+        description: "Which eval to run"
+        required: true
+        type: choice
+        default: agent-dry-run
+        options:
+          - agent-dry-run    # prints run count and token estimate; no API calls, no key needed
+          - retrieval        # retrieval golden set, vector mode; no API calls, no key needed
+          - agent-smoke      # first 3 agent golden cases x 1 run (debugging only; not reported)
+          - agent-official   # all 33 cases x 3 runs (~2 h); only valid from a clean, committed tree
+          - cr-judge         # draft + judge a change request per unlocked group, 3 runs (~10 min)
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals
+  cancel-in-progress: false  # never kill a running official eval because someone pressed the button twice
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      CLOUDGUARD_MODE: mock
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -e ".[dev,agent]"
+
+      - name: Check the key is configured (for evals that call Gemini)
+        if: inputs.eval == 'agent-smoke' || inputs.eval == 'agent-official' || inputs.eval == 'cr-judge'
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::Add GEMINI_API_KEY under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Unit tests first (FakeLLM, no key used)
+        run: pytest -q
+
+      - name: Agent dry run
+        if: inputs.eval == 'agent-dry-run'
+        run: cloudguard eval-agent --dry-run
+
+      - name: Retrieval eval
+        if: inputs.eval == 'retrieval'
+        run: cloudguard eval-retrieval
+
+      - name: Agent smoke run
+        if: inputs.eval == 'agent-smoke'
+        run: cloudguard eval-agent --limit 3 --runs 1
+
+      - name: Agent official run
+        if: inputs.eval == 'agent-official'
+        run: |
+          git status --porcelain
+          cloudguard eval-agent
+
+      - name: Change-request judge
+        if: inputs.eval == 'cr-judge'
+        run: cloudguard --mock eval-cr --runs 3
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-${{ inputs.eval }}-${{ github.run_number }}
+          path: evals/results/
+          retention-days: 30
+          if-no-files-found: ignore
