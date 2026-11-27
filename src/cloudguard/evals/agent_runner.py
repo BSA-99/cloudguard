@@ -83,10 +83,27 @@ def _isolated_env(tmp: str):
                 os.environ[k] = v
 
 
-def run_one(spec: dict[str, Any]) -> dict[str, Any]:
-    """Execute one run in the CURRENT process (the child calls this; tests may too). Returns a RunRecord
-    dict. Never raises: any failure becomes an error record."""
+def _run_fields(run) -> dict[str, Any]:
+    """The record fields that exist at any point of a run (final or mid-run snapshot)."""
     from cloudguard import proposals
+
+    return dict(
+        steps=run.steps,
+        tool_calls=[{"name": tc["name"], "arguments": tc["arguments"], "result": tc["result"].model_dump(mode="json")}
+                    for tc in run.tool_calls],
+        pending_proposals=[p["resource_group_id"] for p in proposals.list_proposals() if p["status"] == "pending"],
+        tokens_in=run.total_input_tokens, tokens_out=run.total_output_tokens, tokens_thought=run.total_thought_tokens,
+        attempts=run.total_attempts, llm_ms=run.total_latency_ms, llm_call_ms=list(run.llm_call_ms),
+    )
+
+
+def run_one(spec: dict[str, Any], flush: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+    """Execute one run in the CURRENT process (the child calls this; tests may too). Returns a RunRecord
+    dict. Never raises: any failure becomes an error record.
+
+    flush(partial_record) is called once the model is known and after every step that ended in tool calls, so
+    a child that is killed or crashes leaves its steps, tool calls and per-call latency behind. It is evidence
+    only: a partial record is never what a finished run returns, and scoring ignores it."""
     from cloudguard.agent import run_agent
     from cloudguard.backends import MockBackend
     from cloudguard.llm import LLMError
@@ -97,20 +114,20 @@ def run_one(spec: dict[str, Any]) -> dict[str, Any]:
             llm = _load_factory(spec["llm_factory"])(spec["case_id"], spec["run_index"])
             rec["model"] = str(getattr(llm, "model", llm.name))
             backend = MockBackend(spec["snapshot"])
+            if flush:
+                flush({**rec, "partial": True})
             start = time.perf_counter()
             try:
-                run = run_agent(llm, backend, spec["request"], max_steps=spec["max_steps"])
+                run = run_agent(
+                    llm, backend, spec["request"], max_steps=spec["max_steps"],
+                    on_step=(lambda r: flush({**rec, **_run_fields(r), "partial": True})) if flush else None,
+                )
             finally:
                 rec["run_ms"] = (time.perf_counter() - start) * 1000
             rec.update(
+                _run_fields(run),
                 status="ok" if run.stopped_reason == "final_answer" else "max_steps",
-                final_answer=run.final_answer, stopped_reason=run.stopped_reason, steps=run.steps,
-                tool_calls=[{"name": tc["name"], "arguments": tc["arguments"], "result": tc["result"].model_dump(mode="json")}
-                            for tc in run.tool_calls],
-                pending_proposals=[p["resource_group_id"] for p in proposals.list_proposals() if p["status"] == "pending"],
-                tokens_in=run.total_input_tokens, tokens_out=run.total_output_tokens,
-                tokens_thought=run.total_thought_tokens,
-                attempts=run.total_attempts, llm_ms=run.total_latency_ms, llm_call_ms=run.llm_call_ms,
+                final_answer=run.final_answer, stopped_reason=run.stopped_reason,
             )
         except LLMError as e:
             rec.update(error=f"LLMError: {e.status}: {e.message}", infrastructure=e.status in INFRA_STATUSES)
@@ -119,8 +136,41 @@ def run_one(spec: dict[str, Any]) -> dict[str, Any]:
     return rec
 
 
+def _write_atomic(path: str, data: dict[str, Any]) -> None:
+    """Write then rename, so a child killed mid-write can't leave a half-written file behind."""
+    tmp = path + ".tmp"
+    Path(tmp).write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _child_main(spec: dict[str, Any], out_path: str) -> None:
-    Path(out_path).write_text(json.dumps(run_one(spec)), encoding="utf-8")
+    final = run_one(spec, flush=lambda partial: _write_atomic(out_path, partial))
+    _write_atomic(out_path, final)
+
+
+def _read_child_file(out: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(out.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def child_record(base: dict[str, Any], out: Path, *, timed_out: bool, timeout_s: float, exitcode: int | None) -> dict[str, Any]:
+    """Turn what the child left behind into a record dict. A finished child wrote a final record. A killed or
+    crashed one may have left a partial snapshot: keep its steps, tool calls and per-call latency as evidence,
+    but the status stays timeout / error, so the run is a failed run exactly as it was before partial flushing."""
+    data = _read_child_file(out) if out.exists() else None
+    finished = data is not None and not data.get("partial")
+    if finished and not timed_out:
+        return data
+    if timed_out:
+        failure = {"status": "timeout", "error": f"killed after {timeout_s:g}s wall-clock"}
+    else:
+        failure = {"status": "error", "error": f"child exited with code {exitcode} without a record"}
+    if data is not None and data.get("partial"):
+        return {**data, **base, **failure, "partial": True}
+    return {**base, **failure}
 
 
 def subprocess_executor(spec: dict[str, Any], timeout_s: float = RUN_TIMEOUT_S) -> RunRecord:
@@ -142,12 +192,7 @@ def subprocess_executor(spec: dict[str, Any], timeout_s: float = RUN_TIMEOUT_S) 
         total_ms = (time.perf_counter() - start) * 1000
 
         base = {"case_id": spec["case_id"], "run_index": spec["run_index"]}
-        if timed_out:
-            data = {**base, "status": "timeout", "error": f"killed after {timeout_s:g}s wall-clock"}
-        elif out.exists():
-            data = json.loads(out.read_text(encoding="utf-8"))
-        else:
-            data = {**base, "status": "error", "error": f"child exited with code {proc.exitcode} without a record"}
+        data = child_record(base, out, timed_out=timed_out, timeout_s=timeout_s, exitcode=proc.exitcode)
     return RunRecord.model_validate({**data, "total_ms": total_ms})
 
 
@@ -242,8 +287,8 @@ def _print_report(report: dict[str, Any]) -> None:
     print(f"cost: {'$%.4f' % report['cost_usd'] if report['cost_usd'] is not None else report['cost_note']}")
 
 
-def cmd_eval_agent(args, *, executor: Executor | None = None, llm_factory: str = DEFAULT_LLM_FACTORY,
-                   sleep: Callable[[float], None] = time.sleep) -> int:
+def _load_inputs(args) -> tuple[Any, list[AgentGoldenCase], bytes] | None:
+    """(manifest, validated cases, golden bytes), or None after printing why not."""
     try:
         gt = GroundTruth.model_validate_json(args.ground_truth.read_text(encoding="utf-8"))
         manifest = CorpusManifest.model_validate_json(args.manifest.read_text(encoding="utf-8"))
@@ -251,7 +296,7 @@ def cmd_eval_agent(args, *, executor: Executor | None = None, llm_factory: str =
         golden_bytes = args.golden.read_bytes()
     except (OSError, ValueError) as e:
         print(f"cannot read inputs: {e}", file=sys.stderr)
-        return 2
+        return None
 
     from cloudguard.tools import TOOL_SPECS, TOOLS
 
@@ -260,7 +305,83 @@ def cmd_eval_agent(args, *, executor: Executor | None = None, llm_factory: str =
         set(TOOLS) & {s["name"] for s in TOOL_SPECS})
     if errors:
         print(f"golden set is invalid ({len(errors)} problem(s)); run `cloudguard validate-agent-golden`", file=sys.stderr)
+        return None
+    return manifest, all_cases, golden_bytes
+
+
+def regenerate_report(args) -> int:
+    """Recompute the report of an existing results file from its stored run records. Calls no API and runs no
+    agent. The source file is never modified: the result is a separate `*_report_regen_*.json` that says it is
+    a report regeneration, names its source (path + sha256) and lists every report field that changed."""
+    src: Path = args.regenerate_report
+    try:
+        raw = src.read_bytes()
+        data = json.loads(raw)
+    except (OSError, ValueError) as e:
+        print(f"cannot read {src}: {e}", file=sys.stderr)
         return 2
+    if not isinstance(data, dict) or data.get("kind") != "agent_eval" or "runs" not in data or "report" not in data:
+        print(f"{src} is not an agent_eval results file", file=sys.stderr)
+        return 2
+    loaded = _load_inputs(args)
+    if loaded is None:
+        return 2
+    manifest, all_cases, golden_bytes = loaded
+    golden_sha = hashlib.sha256(golden_bytes).hexdigest()
+    if golden_sha != data["golden"]["sha256"]:
+        print("refusing: the golden set now differs from the one this results file was scored against", file=sys.stderr)
+        return 2
+
+    case_by_id = {c.id: c for c in all_cases}
+    article_urls = {a.id: a.learn_url for a in manifest.articles}
+    records = [RunRecord.model_validate(r) for r in data["runs"]]
+    scores = [score_run(case_by_id[r.case_id], r, article_urls) for r in records]
+    stored = {(s["case_id"], s["run_index"]): (s["passed"], s["checks"]) for s in data["scores"]}
+    changed = sorted(f"{s.case_id}#{s.run_index}" for s in scores if stored.get((s.case_id, s.run_index)) != (s.passed, s.checks))
+    if changed or len(stored) != len(scores):
+        print(f"refusing: re-scoring the stored records does not reproduce the stored scores ({changed or 'count differs'}); "
+              f"this tool only regenerates the report, it must not change a verdict", file=sys.stderr)
+        return 2
+
+    configured = data["model"] if isinstance(data.get("model"), str) else None
+    prices = load_prices(args.prices)
+    ran = {r.case_id for r in records}
+    report = build_report([c for c in all_cases if c.id in ran], records, scores, prices, default_model=configured)
+    before = data["report"]
+    changes = {k: {"before": before.get(k), "after": report[k]} for k in report if before.get(k) != report[k]}
+
+    commit, dirty = git_state()
+    out = {
+        "kind": "agent_eval_report_regeneration",
+        "api_calls": 0,
+        "note": ("Report regeneration, not a new run: no agent was run and no API was called. The report was recomputed "
+                 "from the run records stored in the source file; every verdict was re-scored and matches the stored one."),
+        "source": {"file": src.name, "sha256": hashlib.sha256(raw).hexdigest(), "official": data.get("official"),
+                   "timestamp": data.get("timestamp"), "git_commit": data.get("git_commit"), "model": data.get("model")},
+        "regenerated_at": datetime.now(timezone.utc).isoformat(),
+        "regenerated_with": {"git_commit": commit, "git_dirty": dirty},
+        "prices": {m: prices.get(m) for m in sorted({r.model for r in records if r.model} | ({configured} if configured else set()))},
+        "scores_match_source": True,
+        "report_changes": changes,
+        "report": report,
+    }
+    args.results_dir.mkdir(parents=True, exist_ok=True)
+    path = args.results_dir / f"{src.stem}_report_regen_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+    path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    print(f"regenerated report from {src.name} (0 API calls); changed report fields: {sorted(changes) or 'none'}")
+    print(f"cost: {'$%.4f' % report['cost_usd'] if report['cost_usd'] is not None else report['cost_note']}")
+    print(f"wrote {path}")
+    return 0
+
+
+def cmd_eval_agent(args, *, executor: Executor | None = None, llm_factory: str = DEFAULT_LLM_FACTORY,
+                   sleep: Callable[[float], None] = time.sleep) -> int:
+    if getattr(args, "regenerate_report", None):
+        return regenerate_report(args)
+    loaded = _load_inputs(args)
+    if loaded is None:
+        return 2
+    manifest, all_cases, golden_bytes = loaded
 
     cases = _select(all_cases, args.case, args.limit)
     if not cases:

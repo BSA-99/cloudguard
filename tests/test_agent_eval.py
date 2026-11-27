@@ -307,3 +307,58 @@ def test_cost_is_reported_only_with_a_complete_price_entry():
     assert build_report(cases, records, scores, full)["cost_usd"] == pytest.approx((100 * 1.0 + (10 + 40) * 2.0) / 1e6)
     empty = build_report(cases, records, scores, {})
     assert empty["cost_usd"] is None and "tokens only" in empty["cost_note"]
+
+
+# --- cost aggregation: a record with no model (killed before the child recorded one) ---------------------------
+
+_FULL = {"m": {"input_per_million_usd": 1.0, "output_per_million_usd": 2.0, "source_url": "https://example.test/pricing",
+               "retrieved": "2026-10-20"}}
+
+
+def _with_killed_run():
+    cases = [_case(id="a")]
+    records, scores = _scored(cases, {"a": [True, True]})
+    records[1] = RunRecord(case_id="a", run_index=2, status="timeout", error="killed after 300s wall-clock", total_ms=300000.0)
+    scores[1] = score_run(cases[0], records[1], ARTICLES)
+    return cases, records, scores
+
+
+def test_a_record_with_no_model_is_priced_with_the_runs_one_model():
+    cases, records, scores = _with_killed_run()
+    report = build_report(cases, records, scores, _FULL)
+    assert report["cost_usd"] == pytest.approx((100 * 1.0 + 10 * 2.0) / 1e6)  # the killed run has 0 tokens
+    assert "a run 2 (timeout)" in report["cost_note"] and "priced with the run's model m" in report["cost_note"]
+
+
+def test_the_configured_model_wins_and_tokens_on_a_modelless_record_are_priced_too():
+    cases, records, scores = _with_killed_run()
+    records[1].tokens_in, records[1].tokens_out = 50, 5
+    report = build_report(cases, records, scores, _FULL, default_model="m")
+    assert report["cost_usd"] == pytest.approx((150 * 1.0 + 15 * 2.0) / 1e6)
+
+
+def test_a_modelless_record_cannot_be_priced_when_the_run_has_two_models_and_the_note_says_why():
+    cases, records, scores = _with_killed_run()
+    records.append(records[0].model_copy(update={"run_index": 3, "model": "other"}))
+    scores.append(scores[0])
+    report = build_report(cases, records, scores, {**_FULL, "other": _FULL["m"]})
+    assert report["cost_usd"] is None and "no model and the run's model can't be inferred" in report["cost_note"]
+    assert "price table empty" not in report["cost_note"]
+
+
+def test_the_note_names_the_model_whose_price_entry_is_missing_or_incomplete():
+    cases, records, scores = _with_killed_run()
+    report = build_report(cases, records, scores, {})
+    assert report["cost_usd"] is None and "no complete price entry" in report["cost_note"] and "m (tokens only)" in report["cost_note"]
+    partial = build_report(cases, records, scores, {"m": {**_FULL["m"], "source_url": ""}})
+    assert partial["cost_usd"] is None and "m (tokens only)" in partial["cost_note"]
+
+
+def test_there_is_no_cost_note_when_every_record_names_its_model():
+    cases = [_case(id="a")]
+    records, scores = _scored(cases, {"a": [True]})
+    assert build_report(cases, records, scores, _FULL)["cost_note"] is None
+
+
+def test_partial_defaults_to_false_for_older_records():
+    assert RunRecord.model_validate({"case_id": "a", "run_index": 1, "status": "ok"}).partial is False

@@ -63,6 +63,9 @@ class RunRecord(BaseModel):
     attempts: int = 0  # LLM calls made including retries (AgentRun.total_attempts)
     llm_ms: float = 0.0  # LLM-call time only
     llm_call_ms: list[float] = Field(default_factory=list)  # per-call wall time, in call order (extra detail)
+    # True if this is the last partial snapshot a child flushed (steps/tool calls/LLM time so far) before it was
+    # killed or crashed, not a finished run. Added after the official run (see RESULTS.md); never read by scoring.
+    partial: bool = False
     run_ms: float = 0.0  # measured in the child around run_agent only
     total_ms: float = 0.0  # measured by the parent: process start to exit, startup included
 
@@ -182,10 +185,41 @@ def _kn(k: int, n: int) -> dict[str, Any]:
     return {"k": k, "n": n, "text": f"{k}/{n}"}
 
 
+def _total_cost(
+    records: list[RunRecord], prices: dict[str, dict[str, Any]], default_model: str | None,
+) -> tuple[float | None, str | None]:
+    """(total USD, note). A record with no model (killed before the child recorded one) is priced with the
+    run's model: default_model if given, else the one model every other record names. The total is None, with
+    a note saying exactly why, if any record cannot be priced."""
+    if not records:
+        return None, "not reported: no records"
+    named = {r.model for r in records if r.model}
+    fallback = default_model or (next(iter(named)) if len(named) == 1 else None)
+    unmodeled = [r for r in records if not r.model]
+    if unmodeled and fallback is None:
+        return None, (f"not reported: {len(unmodeled)} record(s) have no model and the run's model can't be inferred "
+                      f"({len(named)} models named) (tokens only)")
+    used = {r.model or fallback for r in records}
+    unpriced = sorted(m for m in used if cost_usd(m, 0, 0, prices) is None)
+    if unpriced:
+        return None, (f"not reported: no complete price entry (both prices, source_url, retrieved date) for "
+                      f"{', '.join(unpriced)} (tokens only)")
+    total = sum(cost_usd(r.model or fallback, r.tokens_in, r.tokens_out, prices, r.tokens_thought) for r in records)
+    note = None
+    if unmodeled:
+        ids = ", ".join(f"{r.case_id} run {r.run_index} ({r.status})" for r in unmodeled)
+        note = (f"{len(unmodeled)} record(s) with no model recorded [{ids}] were priced with the run's model "
+                f"{fallback}; their recorded tokens are in_tokens={sum(r.tokens_in for r in unmodeled)}, "
+                f"out_tokens={sum(r.tokens_out for r in unmodeled)}")
+    return total, note
+
+
 def build_report(
     cases: list[AgentGoldenCase], records: list[RunRecord], scores: list[RunScore],
-    prices: dict[str, dict[str, Any]] | None = None,
+    prices: dict[str, dict[str, Any]] | None = None, default_model: str | None = None,
 ) -> dict[str, Any]:
+    """default_model prices records that carry no model (a run killed before the child recorded one); if it is
+    not given, the single model the other records name is used."""
     prices = prices or {}
     category_of = {c.id: c.category for c in cases}
     by_case: dict[str, list[RunScore]] = defaultdict(list)
@@ -221,8 +255,7 @@ def build_report(
     infra = sum(1 for s in failed if rec_by_key[(s.case_id, s.run_index)].infrastructure)
     statuses = Counter(r.status for r in records)
 
-    costs = [cost_usd(r.model, r.tokens_in, r.tokens_out, prices, r.tokens_thought) for r in records]
-    cost_total = sum(costs) if records and all(c is not None for c in costs) else None
+    cost_total, cost_note = _total_cost(records, prices, default_model)
     tokens = {"in": sum(r.tokens_in for r in records), "out": sum(r.tokens_out for r in records),
               "thought": sum(r.tokens_thought for r in records)}
 
@@ -242,5 +275,5 @@ def build_report(
                     "llm_ms": latency("llm_ms")},
         "attempts": {"total": sum(r.attempts for r in records), "runs_with_retries": sum(1 for r in records if r.attempts > max(r.steps, 1))},
         "cost_usd": cost_total,
-        "cost_note": None if cost_total is not None else "not reported: price table empty or incomplete for the model (tokens only)",
+        "cost_note": cost_note,
     }

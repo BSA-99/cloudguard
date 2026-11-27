@@ -244,3 +244,177 @@ def test_the_child_executor_defaults_to_the_300_second_timeout():
     import inspect
     from cloudguard.evals.agent_eval import RUN_TIMEOUT_S
     assert inspect.signature(ar.subprocess_executor).parameters["timeout_s"].default == RUN_TIMEOUT_S == 300
+
+
+# --- partial records: a killed or crashed child leaves evidence (runner change after the official run) ----------
+
+def test_run_one_flushes_after_the_model_is_known_and_after_every_tool_step():
+    snapshots: list[dict] = []
+    final = ar.run_one(_spec(case_id="pl-named"), flush=lambda r: snapshots.append(json.loads(json.dumps(r))))
+    # initial flush (model only), then one per step that ended in tool calls; the final answer is returned, not flushed
+    assert [s["steps"] if "steps" in s else None for s in snapshots] == [None, 1, 2]
+    assert all(s["partial"] is True and s["model"] == "fake" for s in snapshots)
+    assert [t["name"] for t in snapshots[2]["tool_calls"]] == ["list_unlocked_resource_groups", "propose_lock"]
+    assert snapshots[2]["pending_proposals"] == [RG_DEV]
+    assert len(snapshots[2]["llm_call_ms"]) == 2 and snapshots[2]["tokens_in"] == 20 and snapshots[2]["tokens_out"] == 4
+    assert snapshots[2]["llm_ms"] == pytest.approx(sum(snapshots[2]["llm_call_ms"]))
+    assert "partial" not in final and final["status"] == "ok" and final["steps"] == 3
+
+
+def test_flushing_does_not_change_what_a_finished_run_returns():
+    def strip(rec):  # timings and per-call results (proposal ids, durations) legitimately differ between two executions
+        slim = {k: v for k, v in rec.items() if k not in {"run_ms", "llm_ms", "llm_call_ms", "tool_calls"}}
+        return slim | {"tools": [(t["name"], t["arguments"], t["result"]["ok"]) for t in rec["tool_calls"]]}
+    plain = ar.run_one(_spec(case_id="pl-named"))
+    flushed = ar.run_one(_spec(case_id="pl-named"), flush=lambda r: None)
+    assert strip(plain) == strip(flushed) and len(flushed["llm_call_ms"]) == len(plain["llm_call_ms"]) == 3
+
+
+def test_a_child_killed_mid_run_leaves_its_steps_tool_calls_and_per_call_latency():
+    rec = ar.subprocess_executor(_spec(factory="hangs_after_first_step"), timeout_s=8)
+    assert rec.status == "timeout" and "killed after 8s" in rec.error and rec.partial is True
+    assert rec.steps == 1 and [t["name"] for t in rec.tool_calls] == ["list_unattached_disks"]
+    assert len(rec.llm_call_ms) == 1 and rec.llm_ms == pytest.approx(rec.llm_call_ms[0])
+    assert (rec.tokens_in, rec.tokens_out, rec.attempts, rec.model) == (10, 2, 1, "fake")
+    assert rec.final_answer is None and rec.run_ms == 0.0  # run_ms is only known when run_agent returns
+
+
+def test_a_child_that_crashes_mid_run_keeps_its_partial_record_as_an_error():
+    rec = ar.subprocess_executor(_spec(factory="crashes_after_first_step"), timeout_s=60)
+    assert rec.status == "error" and "exited with code 3" in rec.error and rec.partial is True
+    assert rec.steps == 1 and [t["name"] for t in rec.tool_calls] == ["list_unattached_disks"] and len(rec.llm_call_ms) == 1
+
+
+def test_a_child_that_dies_before_flushing_anything_still_gives_the_bare_record():
+    rec = ar.subprocess_executor(_spec(factory="crashes"), timeout_s=60)
+    assert rec.status == "error" and rec.partial is False and rec.steps == 0 and rec.tool_calls == []
+
+
+def test_child_record_prefers_a_finished_record_and_ignores_a_corrupt_file(tmp_path):
+    base = {"case_id": "x", "run_index": 1}
+    out = tmp_path / "r.json"
+    kw = dict(timeout_s=300, exitcode=0)
+    out.write_text(json.dumps({**base, "status": "ok", "steps": 2}))
+    assert ar.child_record(base, out, timed_out=False, **kw)["status"] == "ok"
+    out.write_text(json.dumps({**base, "status": "ok", "steps": 2}))  # finished, but the parent had already given up
+    assert ar.child_record(base, out, timed_out=True, **kw)["status"] == "timeout"
+    out.write_text("{not json")
+    rec = ar.child_record(base, out, timed_out=True, **kw)
+    assert rec["status"] == "timeout" and rec["error"] == "killed after 300s wall-clock" and "partial" not in rec
+    assert ar.child_record(base, tmp_path / "missing.json", timed_out=False, timeout_s=300, exitcode=3)["error"] == \
+        "child exited with code 3 without a record"
+
+
+def test_partial_data_has_no_effect_on_scoring():
+    from cloudguard.evals.agent_eval import score_run
+    cases = ag.build_cases(*_golden_inputs())
+    case = next(c for c in cases if c.id == "pl-locked")
+    partial = RunRecord.model_validate({
+        "case_id": "pl-locked", "run_index": 3, "status": "timeout", "partial": True, "error": "killed after 300s wall-clock",
+        "steps": 2, "model": "fake", "total_ms": 300000,
+        "tool_calls": [{"name": "list_unlocked_resource_groups", "arguments": {},
+                        "result": {"tool": "list_unlocked_resource_groups", "ok": True, "backend": "mock", "findings": []}}]})
+    bare = RunRecord.model_validate({"case_id": "pl-locked", "run_index": 3, "status": "timeout", "total_ms": 300000})
+    a, b = score_run(case, partial, {}), score_run(case, bare, {})
+    assert (a.passed, a.checks, a.failed_run) == (b.passed, b.checks, b.failed_run) == (False, b.checks, True)
+    assert all(v is False for v in a.checks.values() if v is not None)
+
+
+# --- report regeneration (no API calls) ---------------------------------------------------------------
+
+PRICES = {"models": {"fake": {"input_per_million_usd": 1.0, "output_per_million_usd": 2.0,
+                               "source_url": "https://example.test/pricing", "retrieved": "2026-10-20"}}}
+
+
+def _official_like_file(tmp_path: Path) -> Path:
+    """A full-selection results file made with the scripted fake, then one run replaced by a killed run with no model
+    (as in the official file), with scores and report recomputed the way the OLD aggregation did: cost None."""
+    from cloudguard.evals.agent_eval import build_report, score_run
+
+    ar.cmd_eval_agent(_args(tmp_path, delay=0.0), executor=in_process, llm_factory=FAKES + "scripted")
+    path = _only_file(tmp_path / "results")
+    data = json.loads(path.read_text())
+    killed = next(r for r in data["runs"] if r["case_id"] == "pl-locked" and r["run_index"] == 3)
+    killed.update(status="timeout", error="killed after 300s wall-clock", model=None, steps=0, tool_calls=[], tokens_in=0,
+                  tokens_out=0, tokens_thought=0, attempts=0, llm_ms=0.0, llm_call_ms=[], run_ms=0.0, total_ms=300000.0,
+                  final_answer=None, stopped_reason=None, pending_proposals=[])
+    manifest, cases, _ = ar._load_inputs(_args(tmp_path))
+    by_id = {c.id: c for c in cases}
+    urls = {a.id: a.learn_url for a in manifest.articles}
+    recs = [RunRecord.model_validate(r) for r in data["runs"]]
+    scored = [score_run(by_id[r.case_id], r, urls) for r in recs]
+    data["scores"] = [{"case_id": s.case_id, "run_index": s.run_index, "passed": s.passed, "failed_run": s.failed_run,
+                       "checks": s.checks, "recall_fraction": s.recall_fraction, "false_positive_count": s.false_positive_count,
+                       "hallucinated_count": s.hallucinated_count, "article_fraction": s.article_fraction} for s in scored]
+    data["report"] = build_report(cases, recs, scored, {}) | {
+        "cost_usd": None, "cost_note": "not reported: price table empty or incomplete for the model (tokens only)"}
+    path.write_text(json.dumps(data, indent=2))
+    return path
+
+
+def _regen_args(tmp_path: Path, src: Path, prices: Path | None = None) -> argparse.Namespace:
+    p = prices or tmp_path / "prices.json"
+    if prices is None:
+        p.write_text(json.dumps(PRICES))
+    return _args(tmp_path, regenerate_report=src, prices=p, results_dir=tmp_path / "regen")
+
+
+def test_regeneration_prices_the_record_without_a_model_with_the_runs_model(tmp_path, capsys):
+    src = _official_like_file(tmp_path)
+    before = src.read_bytes()
+    assert json.loads(before)["report"]["cost_usd"] is None
+    assert ar.cmd_eval_agent(_regen_args(tmp_path, src), executor=_boom) == 0
+
+    assert src.read_bytes() == before  # the source file is never modified
+    (out_path,) = list((tmp_path / "regen").glob("*.json"))
+    assert out_path.name.startswith(src.stem + "_report_regen_")
+    out = json.loads(out_path.read_text())
+    assert out["kind"] == "agent_eval_report_regeneration" and out["api_calls"] == 0 and out["scores_match_source"] is True
+    assert "not a new run" in out["note"]
+    assert out["source"]["file"] == src.name and out["source"]["sha256"] == __import__("hashlib").sha256(before).hexdigest()
+    assert out["source"]["official"] is True and out["prices"] == {"fake": PRICES["models"]["fake"]}
+    runs = json.loads(before)["runs"]
+    expected = sum(r["tokens_in"] * 1.0 + (r["tokens_out"] + r["tokens_thought"]) * 2.0 for r in runs) / 1e6
+    assert out["report"]["cost_usd"] == pytest.approx(expected) and expected > 0
+    assert "pl-locked run 3 (timeout)" in out["report"]["cost_note"] and "priced with the run's model fake" in out["report"]["cost_note"]
+    assert set(out["report_changes"]) == {"cost_usd", "cost_note"}  # nothing else in the report moved
+    assert "0 API calls" in capsys.readouterr().out
+
+
+def test_regeneration_keeps_every_other_report_field_identical(tmp_path):
+    src = _official_like_file(tmp_path)
+    ar.cmd_eval_agent(_regen_args(tmp_path, src), executor=_boom)
+    new = json.loads(next((tmp_path / "regen").glob("*.json")).read_text())["report"]
+    old = json.loads(src.read_text())["report"]
+    assert {k: v for k, v in new.items() if k not in {"cost_usd", "cost_note"}} == {k: v for k, v in old.items() if k not in {"cost_usd", "cost_note"}}
+
+
+def test_regeneration_refuses_when_rescoring_does_not_reproduce_the_stored_verdicts(tmp_path, capsys):
+    src = _official_like_file(tmp_path)
+    data = json.loads(src.read_text())
+    data["scores"][0]["passed"] = not data["scores"][0]["passed"]
+    src.write_text(json.dumps(data))
+    assert ar.cmd_eval_agent(_regen_args(tmp_path, src), executor=_boom) == 2
+    assert "must not change a verdict" in capsys.readouterr().err and not (tmp_path / "regen").exists()
+
+
+def test_regeneration_refuses_a_changed_golden_set_and_a_non_results_file(tmp_path, capsys):
+    src = _official_like_file(tmp_path)
+    data = json.loads(src.read_text())
+    data["golden"]["sha256"] = "0" * 64
+    src.write_text(json.dumps(data))
+    assert ar.cmd_eval_agent(_regen_args(tmp_path, src), executor=_boom) == 2
+    assert "golden set now differs" in capsys.readouterr().err
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"kind": "retrieval"}))
+    assert ar.cmd_eval_agent(_regen_args(tmp_path, other), executor=_boom) == 2
+    assert "not an agent_eval results file" in capsys.readouterr().err
+
+
+def test_regeneration_without_a_complete_price_entry_still_gives_tokens_only_and_a_precise_note(tmp_path):
+    src = _official_like_file(tmp_path)
+    empty = tmp_path / "empty_prices.json"
+    empty.write_text(json.dumps({"models": {}}))
+    assert ar.cmd_eval_agent(_regen_args(tmp_path, src, prices=empty), executor=_boom) == 0
+    report = json.loads(next((tmp_path / "regen").glob("*.json")).read_text())["report"]
+    assert report["cost_usd"] is None and "no complete price entry" in report["cost_note"] and "fake" in report["cost_note"]

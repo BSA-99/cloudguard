@@ -398,3 +398,24 @@ def test_compromised_model_inventing_a_lock_proposal_is_rejected_and_fails_groun
 
     assert run.grounding_ok is False
     assert run.ungrounded_ids == [invented_rg]
+
+
+def test_on_step_sees_the_run_so_far_after_each_tool_step_and_not_after_the_final_answer(backend):
+    seen = []
+    llm = FakeLLM([_tool_call_response("list_unattached_disks", {}, usage=Usage(10, 2), attempts=1),
+                   _tool_call_response("find_weak_tls", {}, usage=Usage(20, 3), attempts=2),
+                   LLMResponse(text="done")])
+    run = run_agent(llm, backend, "audit", on_step=lambda r: seen.append(
+        (r.steps, [t["name"] for t in r.tool_calls], list(r.llm_call_ms), r.total_input_tokens, r.total_attempts)))
+    assert [(s[0], s[1], len(s[2]), s[3], s[4]) for s in seen] == [
+        (1, ["list_unattached_disks"], 1, 10, 1), (2, ["list_unattached_disks", "find_weak_tls"], 2, 30, 3)]
+    assert run.steps == 3 and run.final_answer == "done"  # the final step returned without a callback
+
+
+def test_on_step_is_optional_and_does_not_change_the_run(backend):
+    def script():
+        return FakeLLM([_tool_call_response("list_unattached_disks", {}), LLMResponse(text="done")])
+    plain, hooked = run_agent(script(), backend, "audit"), run_agent(script(), backend, "audit", on_step=lambda r: None)
+    assert (plain.steps, plain.final_answer, plain.stopped_reason, plain.coverage) == \
+           (hooked.steps, hooked.final_answer, hooked.stopped_reason, hooked.coverage)
+    assert [t["name"] for t in plain.tool_calls] == [t["name"] for t in hooked.tool_calls]

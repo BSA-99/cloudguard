@@ -10,6 +10,7 @@
   cloudguard build-index                  # agent extra: embed the RAG corpus into corpus/index/
   cloudguard eval-retrieval [--k 5]        # agent extra: score retrieval against evals/retrieval_golden.jsonl
   cloudguard eval-agent [--case ID] [--limit N] [--runs N] [--dry-run]  # run the agent golden set (mock backend)
+  cloudguard eval-agent --regenerate-report RESULTS.json  # recompute a report from stored records (no API calls)
   cloudguard validate-agent-golden        # check evals/agent_golden.jsonl (schema, tools, IDs, articles, counts)
   cloudguard --mock draft-cr <proposal_id> # agent extra: draft a change request for a lock proposal (Markdown)
 """
@@ -366,6 +367,9 @@ def main(argv: list[str] | None = None, llm: LLMClient | None = None) -> int:
     ea.add_argument("--delay", type=float, default=agent_runner.DEFAULT_DELAY_S, help="seconds to sleep between runs (rate limits)")
     ea.add_argument("--dry-run", action="store_true", help="print the run count and an estimated token count; call nothing")
     ea.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
+    ea.add_argument("--regenerate-report", type=Path, metavar="RESULTS.json", default=None,
+                    help="recompute the report of an existing results file from its stored records (no API calls, no runs); "
+                         "writes a separate *_report_regen_*.json and never modifies the source")
     ea.add_argument("--golden", type=Path, default=agent_golden.DEFAULT_GOLDEN_PATH)
     ea.add_argument("--ground-truth", type=Path, default=agent_golden.DEFAULT_GROUND_TRUTH_PATH)
     ea.add_argument("--retrieval-golden", type=Path, default=agent_golden.DEFAULT_RETRIEVAL_GOLDEN_PATH)

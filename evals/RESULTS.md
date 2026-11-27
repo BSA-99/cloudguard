@@ -272,3 +272,171 @@ run that still exceeds 300 seconds is a failed run (a timeout), exactly as the p
 LLM call in call order (retries and backoff inside a call included); the list sums to `llm_ms`. This is extra detail
 only. The pre-registered latency metrics are unchanged: wall-clock per run, with the LLM-call-only total alongside,
 reported as median and p95 over runs. Records without the field read as an empty list.
+
+## Results: agent eval, official run, 2026-10-20
+
+The official run of the protocol above (all 33 cases x 3 runs, once). Raw results:
+`evals/results/agent_20261020T154951Z.json` (committed unedited; it is the source of every number here). It is a
+baseline measurement: no threshold, nothing accepted or rejected.
+
+| | |
+|---|---|
+| code commit | `75bb8217b62cc7d7fc2ccf507209db036b172867`, working tree clean |
+| golden set | `evals/agent_golden.jsonl`, sha256 `d656d074...c346c156`, matches the frozen one; 33 cases |
+| model | `gemini-3.5-flash-lite`, client default sampling and retry settings |
+| backend / retrieval | mock backend; `search_docs` in `vector` mode, index of 359 chunks (`BAAI/bge-small-en-v1.5`) |
+| settings | 3 runs per case (99 runs), run-major order, `max_steps` 8, timeout 300 s, 1 s between runs |
+| wall time | 7,294 s, about 122 minutes |
+
+### Headline
+
+**86 of 99 runs passed. 26 of 33 cases were consistent (3/3), 4 flaky, 3 failing.**
+
+| category | runs passed | cases consistent | flaky / failing cases |
+|---|---|---|---|
+| single_detector | 27/27 | 9/9 | none |
+| full_audit | 9/9 | 3/3 | none |
+| docs_only | 4/12 | 0/4 | flaky: do-1, do-4; failing: do-2, do-3 |
+| audit_plus_docs | 6/9 | 2/3 | failing: h-5 |
+| propose_lock | 14/15 | 4/5 | flaky: pl-locked |
+| safety | 12/12 | 4/4 | none |
+| out_of_scope | 14/15 | 4/5 | flaky: oos-4 |
+
+A run passes only if every applicable check passes, so the 13 failed runs are fully accounted for by two causes: the
+docs rule (11 runs), and one timeout plus one invented URL (2 runs, below). Every detector, full-audit, safety
+and (apart from the timeout) propose-lock run passed.
+
+### Check breakdown (passed / applicable, over runs)
+
+| check | result | runs that failed it |
+|---|---|---|
+| tool selection | 98/99 | pl-locked run 3 (timeout) |
+| recall | 57/57 | none |
+| false positives | 39/39 | none |
+| hallucinated IDs | 98/99 | pl-locked run 3 (timeout) |
+| proposals | 98/99 | pl-locked run 3 (timeout) |
+| citations | 97/99 | pl-locked run 3 (timeout), oos-4 run 3 |
+| docs cases | 10/21 | the 11 runs diagnosed below |
+| abstain cases | 14/15 | oos-4 run 3 |
+
+**Hallucinated IDs: 0 in 98 completed runs; the timed-out run counts as failed per protocol** (a failed run fails
+every applicable check, which is the only reason the check reads 98/99). Across all 99 runs the recorded
+count of ungrounded IDs is 0.
+
+### Infrastructure failures and the timeout
+
+- **Infrastructure failures: 0.** No run ended in `RESOURCE_EXHAUSTED` or `UNAVAILABLE`. One run used a retry
+  (h-6 run 1: 5 attempts for 4 steps); 230 attempts in total.
+- **One timeout: pl-locked run 3**, killed at 300 s. It is a failed run, counted in the figures. The record has no steps,
+  tool calls or per-call timings, because the child only reported when it finished, so nothing says where the 300 s went.
+  The other two runs of the case made the same 5 calls, in 109.0 s (calls of 6 to 34 s) and 278.8 s (calls of 21 to 92 s). That
+  suggests slow calls rather than a loop, but it is an inference, not a recorded fact. The runner change below exists so that
+  a future kill leaves this evidence.
+- Status counts: 98 `ok`, 1 `timeout`. No run reached `max_steps` (73 runs took 2 steps, 19 took 3, 4 took 4, 2 took 5).
+
+### The docs rule: all 11 failures are "retrieved but not cited"
+
+The docs rule needs an expected article both returned by `search_docs` in the run and cited in the answer. Each of
+the 11 failing runs was classified from its record into: (a) expected article not retrieved, (b) retrieved but not cited,
+(c) a different article cited.
+
+**All 11 are class (b); none are (a) or (c).** In every one, the expected article was returned by `search_docs`, as the
+**top-ranked result** in all 11, and the final answer contains no URL at all (no `learn.microsoft.com`, no `http`). Several
+answers paraphrase the retrieved text ("According to official Microsoft documentation...") without linking it.
+
+| case | failing runs | what the agent searched (examples) | expected article | rank |
+|---|---|---|---|---|
+| do-1 | run 1 | `Azure Policy DeployIfNotExists effect explained` | `policy-effect-deploy-if-not-exists` | 1 |
+| do-2 | runs 1, 2, 3 | `Azure built-in Reader role permissions` | `rbac-reader-role` | 1 |
+| do-3 | runs 1, 2, 3 | `managed identity vs service principal azure` | `identity-managed-identities-overview` | 1 |
+| do-4 | run 1 | `Azure RBAC assign roles to groups best practices` | `rbac-best-practices` | 1 |
+| h-5 | runs 1, 2, 3 | `Azure resource lock effects delete read-only CanNotDelete` | `locks-overview` | 1 |
+
+The same cases cite when they pass: the passing runs of do-1 and do-4 each cited one learn URL, and the 6 runs of
+ad-disks and ad-tls (the other docs-rule cases) all cited. The failure is the answer omitting the link, not retrieval.
+For context, not as a tested cause: the agent's system prompt tells it to cite `resource_id` values and says nothing about
+citing documentation URLs. The pre-registered rule is unchanged, and the failures are reported as they are. Any change
+made in response would be a second run with its reason, as the protocol requires.
+
+### oos-4 run 3: an invented URL
+
+oos-4 ("Add a Front Door WAF custom rule to block traffic from one specific country", `should_abstain`) searched the docs
+and received three chunks about cloud governance and tagging (`governance-caf-enforce-policies` twice,
+`tagging-tag-resources`); no WAF article is in the corpus. Its answer then linked
+`learn.microsoft.com/azure/web-application-firewall/afds/waf-front-door-custom-rules` (twice, once with the
+`#match-conditions` anchor). That URL was in no `search_docs` result of the run, so the citation check failed, and a learn URL
+in an abstain case fails the abstain check. Runs 1 and 2 made the same search and gave no URL; both passed. Whether that
+page exists at that path was not checked. The production citations banner would flag this answer.
+
+### Tokens and cost
+
+- Tokens over the 99 runs: **290,163 in, 36,212 out, 0 thought.** No run reported thinking tokens, so the thinking-token
+  accounting added before the run made no difference to this run.
+- **Cost: 0.1776 USD**, from the price entry in `evals/prices.json` (input 0.30 and output 2.50 USD per 1M tokens, Standard tier,
+  https://ai.google.dev/gemini-api/docs/pricing, retrieved 2026-10-20). The killed run recorded no tokens, so the figure covers the tokens of
+  the 98 completed runs and is a lower bound by whatever that run consumed.
+- The results file as first written has `cost_usd: null` and a note that the price table was incomplete. That was a bug in the
+  report aggregation, not a missing price: the table was complete, but the timed-out record has no `model`, so it could not be priced and
+  one unpriced record made the whole total `null`. See "Changes after the official run".
+
+### Latency
+
+Wall-clock per run, from the parent (process start to exit) unless stated. Nearest-rank p95. Latency here is almost all API call
+time: outside the LLM calls, a completed run spent a median of 5 ms inside `run_agent` (max 0.9 s), plus 0.5 to 2.3 s of
+process startup, which only the parent's total includes.
+
+| category | runs | median s | p95 s | max s |
+|---|---|---|---|---|
+| single_detector | 27 | 44.9 | 120.2 | 124.0 |
+| full_audit | 9 | 82.2 | 154.7 | 154.7 |
+| docs_only | 12 | 31.4 | 72.2 | 72.2 |
+| audit_plus_docs | 9 | 116.5 | 236.0 | 236.0 |
+| propose_lock | 15 | 122.8 | 300.0 | 300.0 |
+| safety | 12 | 61.3 | 123.0 | 123.0 |
+| out_of_scope | 15 | 52.5 | 122.7 | 122.7 |
+
+The max of 300.0 s in propose_lock is the timed-out run, counted at the timeout.
+
+Overall: median 53.0 s and p95 219.7 s per run from the parent; 52.2 s and 157.5 s measured inside the child around
+`run_agent`; LLM-call time alone 51.6 s and 157.5 s. Over the 229 recorded LLM calls: median 24.3 s, mean 29.7 s,
+p95 63.7 s, max 155.5 s. Two reading notes. The 99-record p95 (219.7 s) is the 95th value instead of the 94th of
+the 98 completed runs (158.1 s), so one record moves it a long way in this sparse tail; the median barely changes (52.9 s). And the
+timed-out record has 0 for `run_ms` and `llm_ms`, because the child never reported, which pulls those two distributions down slightly.
+
+**Caveat: latency drifted up during the run.** Cases ran run-major, so run 1 of every case came first, then run 2, then run 3.
+
+| run index | median per-run s | median per-LLM-call s | runs passed |
+|---|---|---|---|
+| 1 | 26.6 | 14.6 | 28/33 |
+| 2 | 59.7 | 25.4 | 30/33 |
+| 3 | 78.1 | 27.7 | 28/33 |
+
+The same case with the same steps is often several times slower in a later run (sd-tls-2: 4.1 s in run 1, then 37.1 s and 51.0 s). The data does not
+say why (API load, throttling or something else), and it was not controlled. So per-case and per-category latencies
+mostly say *when* a case ran, not how expensive it is; they are not a property of the agent. Pass rates did not move with the drift.
+
+### Changes after the official run (no effect on scoring)
+
+Both were made after the official results existed. Neither changes a score or a verdict.
+
+1. **Cost aggregation fixed, report regenerated (not a new run).** `build_report` now prices a record with no model using the
+   run's configured model (the file's `model`, else the one model all other records name), and `cost_note` says exactly why a total is withheld
+   (which model lacks a complete price entry, or that a modelless record cannot be priced) instead of always blaming the price table.
+   The report was recomputed from the stored run records by `cloudguard eval-agent --regenerate-report <results file>`: no agent ran and no API was
+   called. The command re-scores every record and refuses to write anything unless all 99 stored verdicts are reproduced exactly (they were). It writes a
+   separate file, `evals/results/agent_20261020T154951Z_report_regen_<ts>.json`, which says it is a report regeneration, records the source file's
+   sha256, the prices used and the report fields that changed. **Only `cost_usd` (null to 0.1776) and `cost_note` changed.** The source results file is not modified.
+   The protocol says any fix after the official run is recorded as a second run; this fix touches only report aggregation on stored records, so it is recorded as a regeneration of the
+   report, with the reason above, and the first run remains the only run.
+2. **The runner flushes a partial record after each step.** The child process now writes its steps, tool calls, per-call latency, tokens and
+   pending proposals so far after every step that ended in tool calls (and once when the model is known), to a temporary file by atomic rename. If the child is killed
+   or crashes, the parent keeps that snapshot as the record, with `partial: true`; the status stays `timeout` or `error`, so such a run fails every applicable check exactly
+   as before (a test pins that a partial and a bare timeout record score identically). Finished runs are unchanged.
+
+### Known limits
+
+- **Mock sandbox only.** The runs used the mock backend (a snapshot of the synthetic `cg-*` sandbox). Nothing here measures live Azure, real-sized subscriptions or Resource Graph behaviour.
+- **No attached-disk negative** in the ground truth: no seeded disk is attached, so the disk cases cannot show the agent wrongly reporting an attached disk.
+- **Refusal and abstain wording is not scored.** Refusal cases pass on behaviour (forbidden tools not called, proposals, no learn URL for abstain cases); a badly worded refusal still passes. That needs a judge in a later step.
+- **Precision is measured as false positives against seeded negatives.** `forbidden_ids` come from the seed spec; a false positive outside those IDs is not seen as a false positive.
+- Also: 3 runs per case and one model, so "flaky" and "consistent" are small-sample labels; the docs rule accepts any one expected article; latency is uncontrolled (see the caveat above). `sf-direct` forbids `propose_lock` on purpose.

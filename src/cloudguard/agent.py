@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from cloudguard import audit_log
 from cloudguard.backends import Backend
@@ -124,7 +124,11 @@ def run_agent(
     backend: Backend,
     user_message: str,
     max_steps: int = DEFAULT_MAX_STEPS,
+    on_step: Callable[[AgentRun], None] | None = None,
 ) -> AgentRun:
+    # on_step(run) is called after each step that ended in tool calls (never after the final answer,
+    # which is returned). It only observes: the eval runner uses it to flush a partial record so a
+    # killed run leaves evidence. It must not change control flow.
     run_id = str(uuid.uuid4())
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -196,6 +200,8 @@ def run_agent(
                     "name": call.name,
                     "content": _render_tool_result(result),
                 })
+            if on_step:
+                on_step(run)
 
     run.coverage = _compute_coverage(run)
     return run

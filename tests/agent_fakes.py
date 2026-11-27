@@ -43,3 +43,28 @@ def raises_bad_request(case_id: str, run_index: int):
 
 def leaks_key(case_id: str, run_index: int):
     raise RuntimeError(f"auth failed for key {os.environ.get('GEMINI_API_KEY')}")
+
+
+class _AfterFirstStep:
+    """One scripted tool-call step (10 in / 2 out tokens), then `then()` on the second call."""
+
+    name = "fake"
+
+    def __init__(self, then):
+        self._then = then
+        self._calls = 0
+
+    def generate(self, messages, tool_specs, response_schema=None):
+        self._calls += 1
+        if self._calls == 1:
+            return _call("list_unattached_disks")
+        self._then()
+        raise AssertionError("unreachable")
+
+
+def hangs_after_first_step(case_id: str, run_index: int):
+    return _AfterFirstStep(lambda: time.sleep(60))
+
+
+def crashes_after_first_step(case_id: str, run_index: int):
+    return _AfterFirstStep(lambda: os._exit(3))
