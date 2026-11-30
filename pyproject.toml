@@ -26,6 +26,8 @@ live = [
 ]
 dev = [
     "pytest>=8",
+    # tests/test_k8s_manifests.py parses k8s/*.yaml
+    "pyyaml>=6",
 ]
 # Only needed to actually call an LLM. FakeLLM and the TOOL_SPECS conversion tests need none
 # of this, so mock-mode tests and CI stay key-free.
