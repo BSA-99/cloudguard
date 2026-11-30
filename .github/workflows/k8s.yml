@@ -1,0 +1,68 @@
+name: k8s
+
+# Builds the image, deploys k8s/ to a throwaway kind cluster on the runner, and smoke-tests the
+# running pod. No cloud account, no registry push, no secrets: costs nothing to run.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kind-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t cloudguard:dev .
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: cloudguard
+
+      - name: Load image into kind
+        run: kind load docker-image cloudguard:dev --name cloudguard
+
+      - name: Deploy
+        run: |
+          kubectl apply -k k8s/
+          kubectl -n cloudguard rollout status deployment/cloudguard --timeout=240s
+          kubectl -n cloudguard get pods -o wide
+
+      - name: "Smoke test: health endpoint through the Service"
+        run: |
+          kubectl -n cloudguard port-forward svc/cloudguard 8501:80 >/tmp/pf.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8501/_stcore/health | grep -qx ok; then
+              echo "health ok"; exit 0
+            fi
+            sleep 2
+          done
+          cat /tmp/pf.log; exit 1
+
+      - name: "Smoke test: detectors score against ground truth inside the pod"
+        run: kubectl -n cloudguard exec deploy/cloudguard -- cloudguard check
+
+      - name: "Smoke test: hardening holds at runtime"
+        run: |
+          uid=$(kubectl -n cloudguard exec deploy/cloudguard -- id -u)
+          test "$uid" = "10001" || { echo "expected uid 10001, got $uid"; exit 1; }
+          if kubectl -n cloudguard exec deploy/cloudguard -- touch /app/should-fail 2>/dev/null; then
+            echo "root filesystem is writable"; exit 1
+          fi
+          kubectl -n cloudguard exec deploy/cloudguard -- test -s /data/audit_log.jsonl
+          echo "non-root, read-only root filesystem, audit log written to /data"
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl -n cloudguard describe deployment/cloudguard || true
+          kubectl -n cloudguard describe pods || true
+          kubectl -n cloudguard logs deploy/cloudguard --tail=200 || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -50 || true

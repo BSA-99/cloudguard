@@ -335,6 +335,44 @@ assumed — `entra-docs` turned out to differ from its sibling repos):
 article text. Full attribution strings (with per-repo LICENSE links) are in
 `docs/corpus_manifest.json`.
 
+## Run it on Kubernetes
+
+The same mock-mode app ships as a container and a set of plain Kubernetes manifests in `k8s/`
+(Kustomize). No cloud account or registry needed: the `k8s` GitHub Actions workflow builds the
+image, deploys it to a throwaway [kind](https://kind.sigs.k8s.io/) cluster on every pull
+request, and smoke-tests the running pod.
+
+```bash
+docker build -t cloudguard:dev .
+kind create cluster --name cloudguard
+kind load docker-image cloudguard:dev --name cloudguard
+kubectl apply -k k8s/
+kubectl -n cloudguard rollout status deployment/cloudguard
+kubectl -n cloudguard port-forward svc/cloudguard 8501:80   # open http://localhost:8501
+kubectl -n cloudguard exec deploy/cloudguard -- cloudguard check
+
+# Optional, to let "Run audit" call Gemini (never committed, never in the image):
+kubectl -n cloudguard create secret generic cloudguard-llm --from-literal=GEMINI_API_KEY=...
+```
+
+| Piece | What it does |
+|---|---|
+| `Dockerfile` | `python:3.12-slim`, non-root user 10001, mock mode by default, Streamlit health check; `.dockerignore` keeps `.env` and local JSONL state out of the image |
+| `k8s/namespace.yaml` | `cloudguard` namespace enforcing the **restricted** Pod Security Standard |
+| `k8s/deployment.yaml` | 1 replica, read-only root filesystem, all capabilities dropped, no privilege escalation, no service-account token, CPU/memory requests and limits, startup/readiness/liveness probes on `/_stcore/health`, audit log and proposals on an `emptyDir` at `/data` |
+| `k8s/configmap.yaml` | `CLOUDGUARD_MODE=mock`, model name |
+| `k8s/service.yaml` | `ClusterIP` service, reached with `port-forward` |
+
+What CI checks on the live pod: the rollout completes, the health endpoint answers `ok` through
+the Service, `cloudguard check` scores the detectors against ground truth inside the pod, the
+process runs as uid 10001, the root filesystem rejects writes, and the audit log lands in `/data`.
+`tests/test_k8s_manifests.py` pins the same hardening statically so a later edit can't drop it.
+
+Limits, stated plainly: one replica, because `audit_log.jsonl` and `proposals.jsonl` live on a
+per-pod volume and are lost when the pod is replaced; scaling out waits for the Day-6 Postgres
+audit history. Live mode (Resource Graph) is not wired up in the cluster yet; it would need
+workload identity with a Reader role, which belongs with the Day-5 deploy work.
+
 ## Responsible design
 
 - Read-only by construction: Resource Graph has no write API and the ARM Management Locks
@@ -353,6 +391,7 @@ article text. Full attribution strings (with per-repo LICENSE links) are in
 3. RAG over ~30 Microsoft Learn pages, change-request drafts with citations
 4. Eval harness: precision/recall, tool selection, hallucinated IDs, retrieval hit rate, cost, latency
 5. Terraform + GitHub Actions OIDC deploy to Azure Container Apps
+   - ✅ Container image + Kubernetes manifests, deployed and smoke-tested on kind in CI
 6. FastAPI + Postgres audit history, Streamlit dashboard
 7. Docs, architecture diagram, demo
 

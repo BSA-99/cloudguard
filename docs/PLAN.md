@@ -83,6 +83,10 @@ after they are measured.
 - [ ] One improvement with before/after numbers recorded in `evals/RESULTS.md`
 
 ## Day 5 — Deploy
+- [x] Container + Kubernetes: `Dockerfile` (non-root, mock default), `k8s/` Kustomize manifests (restricted
+      Pod Security namespace, read-only root fs, probes, requests/limits, optional `cloudguard-llm` Secret),
+      `.github/workflows/k8s.yml` deploys to kind and smoke-tests health, `cloudguard check` and hardening in the
+      pod; `tests/test_k8s_manifests.py` pins the hardening. One replica until Postgres replaces the JSONL files.
 - [ ] Terraform: Container Apps env + app, managed identity with Reader
 - [ ] GitHub Actions OIDC (federated credential), no client secrets
 - [ ] Token, cost, latency logging
