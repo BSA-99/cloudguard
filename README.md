@@ -150,8 +150,10 @@ attempts, latency). Exits non-zero if grounding failed or the run hit `max_steps
 
 ```bash
 pip install -e ".[agent]"
-streamlit run app/streamlit_app.py
+PYTHONPATH=. streamlit run app/streamlit_app.py
 ```
+
+Run it from the repo root; `PYTHONPATH=.` is the same setting the Dockerfile uses (`ENV PYTHONPATH=/app`).
 
 Sidebar: mock/live toggle, max steps, the request text, a "Run audit" button, and the
 active model name. The run only happens on that click — Streamlit reruns the whole script
