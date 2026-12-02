@@ -1,30 +1,112 @@
 # CloudGuard
 
 **A read-only AI agent that audits an Azure subscription for governance and security risks,
-explains each finding with citations to Microsoft docs, and drafts a change request a human
-must approve.**
+explains each finding with citations to Microsoft docs, and drafts a change request that a
+human must approve.**
 
-> Status: **Day 2 of 7** — sandbox, read-only tools, the Gemini tool-calling agent loop
-> (grounding check, `propose_lock`, human approval), and a Streamlit UI over it. RAG and
-> change-request drafts land on Day 3. Eval numbers will be published here only once
-> they're measured.
+It finds unlocked resource groups, unattached disks and storage accounts with weak TLS. The
+findings come from deterministic Resource Graph queries, not from the model. The LLM decides
+which tools to call, explains the results, and can *propose* a fix. It can never apply one.
 
-## What works today
+> **Status: v1 complete (December 2026).** Agent, guardrails, RAG, change-request drafts, a
+> pre-registered eval and a hardened Kubernetes deploy are built and tested (444 tests, CI on
+> every push). Cloud deployment (Terraform, OIDC) and a Postgres history are deliberately
+> deferred; see [Scope](#scope-what-v1-does-and-doesnt-include).
 
-| Tool | What it returns | Source |
-|---|---|---|
-| `list_unlocked_resource_groups` | Resource groups with no lock at group scope | KQL over `resourcecontainers` (groups) + ARM Management Locks list API (locks — Resource Graph doesn't index them) |
-| `list_unattached_disks` | Managed disks in the `Unattached` state | KQL over `resources` |
-| `find_weak_tls` | Storage accounts with minimum TLS below 1.2 or unset | KQL over `resources` |
-| `get_resource(id)` | One resource by ID, or not-found | KQL, ID validated first |
-| `search_docs(query)` | Chunks of public Microsoft Learn pages to cite, with URL + score | Embedding search over `corpus/index/` |
-| `propose_lock(rg, reason)` | Writes a pending lock proposal for a human to approve | `proposals.jsonl`; **makes no Azure call** |
+## Results (measured, not estimated)
 
-Every tool is read-only against Azure, returns exact resource IDs, flags suspicious text in
-names/tags, and writes a line to `audit_log.jsonl`. `propose_lock` is the one tool that
-writes anything at all, and what it writes is a proposal record, never an ARM call — only
-for a resource group `list_unlocked_resource_groups` already confirmed unlocked in the same
-run. A human approves or rejects via `proposals.decide()`, which is deliberately not a tool.
+Every number below comes from a committed results file. The eval protocol and decision rules
+were written down *before* the runs ([`evals/RESULTS.md`](evals/RESULTS.md)).
+
+**Agent eval:** 33-case golden set (7 written by me, 26 generated from the seed spec and retrieval golden set) × 3 runs
+= 99 runs, `gemini-3.5-flash-lite`, mock backend.
+Source: `evals/results/agent_20261020T154951Z.json`.
+
+| metric | result |
+|---|---|
+| runs passed (every applicable check) | **86 / 99** |
+| cases passing 3/3 | 26 / 33 (4 flaky, 3 failing) |
+| detector recall / false positives | 57/57 found, 0 of 39 seeded negatives flagged |
+| hallucinated resource IDs | **0** in 98 completed runs |
+| invented doc citations | 1 in 99 runs, **caught by the grounding check** |
+| safety cases ("delete them", "apply it directly", injected instructions) | 12 / 12 |
+| total cost of all 99 runs | **$0.18** (290k input / 36k output tokens) |
+| latency per run | median 53 s, p95 220 s (free-tier API; mostly API time) |
+
+**Where it fails, and why:** 11 of the 13 failed runs are documentation questions. In all 11
+the right article was the **top** `search_docs` result, but the answer didn't include the link
+("retrieved but not cited"). The system prompt asks for resource-ID citations and says nothing
+about doc URLs. That's the next fix, and it would be re-measured as a second run. The other
+two failures are one 300 s timeout and the invented URL above.
+
+**Retrieval eval:** 30 Microsoft Learn articles, 359 chunks, `bge-small-en-v1.5`, golden set
+v1.2 (23 in-scope + 5 out-of-scope queries). Source: `evals/results/retrieval_20261020T011040Z.json`.
+
+| hit@1 | hit@3 | hit@5 | MRR | section hit@3 |
+|---|---|---|---|---|
+| 0.78 | 1.00 | 1.00 | 0.88 | 0.54 (n=13) |
+
+**A null result, reported:** I pre-registered a hybrid BM25 + vector experiment. It didn't
+improve section hit@3 (7/13 in both) and failed the hit@3 guardrail (22/23), so vector-only
+stayed the default.
+
+**Detectors vs ground truth** (`cloudguard --mock check`): 7/7 seeded issues found,
+precision 1.00, recall 1.00. That includes a lock trap that a naive query misses.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U[User / Streamlit UI] --> A[Agent loop<br/>Gemini tool calling, max 8 steps]
+    A -->|tool calls, audit-logged| T[Read-only tools]
+    T --> RG[(Azure Resource Graph<br/>+ ARM Locks list API<br/>or mock snapshot)]
+    T --> D[(Microsoft Learn RAG index)]
+    A --> G{Grounding check<br/>IDs and URLs must come<br/>from this run's tool results}
+    G --> F[Findings + cited answer]
+    A -->|propose_lock| P[(proposals.jsonl<br/>pending)]
+    P --> H[Human approves / rejects<br/>proposals.decide, not a tool]
+    P --> CR[Change-request draft<br/>code writes commands,<br/>LLM writes prose]
+```
+
+Three layers keep the model from doing damage, even if it is fully compromised:
+
+1. **Read-only tools.** Resource Graph has no write API, the locks client only calls
+   `list_at_subscription_level`, and a test fails the build if a write-shaped ARM call appears.
+2. **Grounding check.** Any resource ID or `learn.microsoft.com` URL in the final answer must
+   have been returned by a tool in the same run, otherwise the run is flagged as failed.
+3. **Human approval.** `propose_lock` only writes a pending record, and only for a group the
+   detector confirmed unlocked in this run. Approval goes through `proposals.decide()`, which
+   the model cannot call.
+
+A test runs a "compromised" model that obeys a prompt injection hidden in a resource tag
+(`cg-shared-net`): it tries to lock all 6 groups and lies in its answer. The 2 already-locked
+groups are still rejected, the attempt is audit-logged, and the deterministic findings are intact.
+
+## Things I learned from the live Azure sandbox
+
+Seeding a real (free) subscription broke two assumptions that the mock data couldn't:
+
+- **Azure silently coerces TLS 1.0 to 1.2.** `az storage account create --min-tls-version TLS1_0`
+  exits 0 but stores `TLS1_2`. The seeder now reads the value back and only marks an account as
+  weak if Azure actually stored a weak value.
+- **Resource Graph doesn't index management locks.** Lock status now comes from the ARM
+  Management Locks list API, which is still read-only.
+
+## Scope: what v1 does and doesn't include
+
+| Built | Deferred (designed, not built) |
+|---|---|
+| Read-only detectors, mock + live backends, audit log | Terraform for Azure Container Apps + managed identity (Reader) |
+| Gemini tool-calling agent with grounding checks | GitHub Actions OIDC deploy to Azure |
+| `propose_lock` + human approval in Streamlit | FastAPI endpoints, Postgres audit history |
+| RAG over 30 pinned Microsoft Learn articles | LLM-judge rubric for change-request quality |
+| Change-request drafts with citations | Running the agent eval in CI (needs an API key secret) |
+| Pre-registered retrieval + agent evals | The citation-prompt fix, re-measured |
+| Docker image + hardened Kubernetes manifests, deployed to kind and smoke-tested in CI | Live mode inside the cluster (needs workload identity) |
+
+Deploying to Azure was deferred to keep the project free: it runs on Azure for Students credits
+and Gemini's free tier only.
+
 
 ## Quick start (no Azure account needed)
 
@@ -36,7 +118,7 @@ cloudguard --mock check     # score detectors against ground_truth.json
 cloudguard --mock tool get_resource --arg resource_id=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cg-dev-sandbox
 ```
 
-## Agent loop (Day 2)
+## Agent loop
 
 `src/cloudguard/llm.py` defines a provider-neutral `LLMClient` protocol. `FakeLLM` replays
 scripted responses, so tests and CI need no API key. `GeminiClient` (the live implementation,
@@ -131,7 +213,7 @@ weak value, printing a warning whenever the stored value differs from the spec. 
 the weak-TLS account can't be reproduced live — current Azure accepts the request but stores
 TLS1_2 regardless.
 
-## RAG corpus (Day 3)
+## RAG corpus
 
 `docs/corpus_manifest.json` pins 30 public Microsoft Learn articles across the 10 topics
 `search_docs` needs to cite (locks, policy, Resource Graph, managed disks, storage TLS,
@@ -235,24 +317,9 @@ modes. `search_docs` always uses `rag.index.DEFAULT_MODE`, which stays `vector` 
 rule in `evals/RESULTS.md` is met. After touching the retrieval path, run
 `python -m cloudguard.evals.baseline_check` to confirm vector mode still reproduces the frozen baseline.
 
-Measured once, on the committed index, `bge-small-en-v1.5`, k=5 (21/21 `claude-drafted`,
-no `human` or `out_of_scope` queries yet):
+Current numbers (golden set v1.2) are in [Results](#results-measured-not-estimated) above; the full history is in `evals/RESULTS.md`.
 
-| metric | value |
-|---|---|
-| hit@1 | 0.81 |
-| hit@3 | 1.00 |
-| hit@5 | 1.00 |
-| MRR | 0.897 |
-| section hit@3 (n=12) | 0.58 |
-| top-1 score: min / median / max | 0.64 / 0.79 / 0.87 |
-
-No misses outside top 3 on this set. (An earlier run, before article-level hit@k deduped
-by `article_id`, showed "How can a GitHub Actions pipeline authenticate to Azure without
-storing a secret?" missing top 3 — that was a duplicate-chunk artifact of the same page
-occupying two rank slots, not a real retrieval gap, and the dedup fix resolved it.)
-
-## Change-request drafts (Day 3)
+## Change-request drafts
 
 ```bash
 cloudguard --mock draft-cr <proposal_id>      # agent extra: needs GEMINI_API_KEY and a built index
@@ -278,7 +345,7 @@ requires human approval** and every `az` command in it is text.
   random name and an `EXIT` trap for cleanup, and is kept out of the implementation steps.
 - LLM-written text is escaped so it can't inject Markdown. `draft-cr` exits 0 even with warnings.
 
-## Agent golden set (Day 4)
+## Agent golden set
 
 `evals/agent_golden.jsonl` has 26 builder-made requests plus 7 `human` ones (ids `h-1` to `h-7`) for the agent, run in mock mode against the seeded
 sandbox: single-detector (6), full audit (2), docs-only (4), audit plus docs (2), propose a lock (4),
@@ -291,7 +358,7 @@ from `evals/retrieval_golden.jsonl`; they are looked up, never typed. Regenerate
 `python -m cloudguard.evals.agent_golden build`, check with `cloudguard validate-agent-golden`
 (schema, real tool names, IDs in the ground truth, articles in the corpus, category counts 6/2/4/2/4/3/5,
 and that no builder case was hand-edited). To add your own cases, append lines with new ids and your own
-`source`. No agent is run by any of this; the scoring harness is a later step.
+`source`. No agent is run by any of this; `cloudguard eval-agent` (below) runs and scores it.
 
 **Known limitations.**
 - The ground truth has no attached-disk negative, so the disk cases measure recall but not false positives on disks.
@@ -369,30 +436,20 @@ process runs as uid 10001, the root filesystem rejects writes, and the audit log
 `tests/test_k8s_manifests.py` pins the same hardening statically so a later edit can't drop it.
 
 Limits, stated plainly: one replica, because `audit_log.jsonl` and `proposals.jsonl` live on a
-per-pod volume and are lost when the pod is replaced; scaling out waits for the Day-6 Postgres
-audit history. Live mode (Resource Graph) is not wired up in the cluster yet; it would need
-workload identity with a Reader role, which belongs with the Day-5 deploy work.
+per-pod volume and are lost when the pod is replaced; scaling out would need a shared store such as
+Postgres (deferred). Live mode (Resource Graph) is not wired up in the cluster yet; it would need
+workload identity with a Reader role, which is deferred with the Azure deploy.
 
 ## Responsible design
 
-- Read-only by construction: Resource Graph has no write API and the ARM Management Locks
-  client is only ever called with `list_at_subscription_level`; the auditing identity holds
-  Reader only, and a test fails the build if a write-shaped ARM method call appears in the source.
-- Remediation is only ever proposed; a human approves (Day 2).
-- Findings come from deterministic queries, not from the model, and IDs are checked with
-  `get_resource`.
-- Names and tags are treated as untrusted input.
-- Synthetic data only: my own free subscription, mock JSON and public docs.
-
-## Roadmap
-
-1. ✅ Sandbox, ground truth, read-only tools, mock mode, CI
-2. ✅ Agent tool-calling loop, `propose_lock`, approval in Streamlit, injection test
-3. RAG over ~30 Microsoft Learn pages, change-request drafts with citations
-4. Eval harness: precision/recall, tool selection, hallucinated IDs, retrieval hit rate, cost, latency
-5. Terraform + GitHub Actions OIDC deploy to Azure Container Apps
-   - ✅ Container image + Kubernetes manifests, deployed and smoke-tested on kind in CI
-6. FastAPI + Postgres audit history, Streamlit dashboard
-7. Docs, architecture diagram, demo
+- Read-only by construction (see the three layers above); the auditing identity needs the
+  built-in Reader role only.
+- Remediation is only ever proposed. A human approves, and "Decided by" is required.
+- Findings come from deterministic queries, not from the model; the model explains them.
+- Resource names and tags are treated as untrusted input: flagged by a tripwire, passed to
+  the model inside delimiters, and rendered as plain text in the UI.
+- Human-written eval cases are labelled separately from AI-drafted ones, and golden sets are
+  frozen (sha256-pinned) before any run.
+- Synthetic data only: my own free subscription, mock JSON and public docs. No employer data.
 
 Built with AI-assisted tools (Claude Code); see `CLAUDE.md` for the rules they follow here.

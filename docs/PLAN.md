@@ -1,5 +1,9 @@
 # CloudGuard build plan
 
+> **v1 closed, December 2026.** Days 1–4 are done, and Day 5 is done as far as the container and Kubernetes work.
+> Anything still unticked is marked *deferred*: it was scoped out of v1 on purpose to keep the project free
+> (Azure for Students credits + Gemini free tier). It wasn't abandoned halfway. The README's Scope table lists the same items.
+
 Work one day at a time. At the end of each day: tests green, README "Status" line updated,
 the boxes below ticked, one commit (or a few small ones). Eval numbers are written down only
 after they are measured.
@@ -9,10 +13,10 @@ after they are measured.
 - [x] `ground_truth.json` generated from the spec (not from the tools)
 - [x] Read-only KQL tools: `list_unlocked_resource_groups`, `list_unattached_disks`, `find_weak_tls`, `get_resource`, `search_docs`
 - [x] `--mock` mode from saved JSON; audit log; untrusted-text flags; CI
-- [ ] Seed the real free subscription (`python sandbox/seed.py --apply`)
-- [ ] Verify `RESOURCE_GROUPS` in Resource Graph Explorer returns all 6 groups (lock status now comes from the ARM Management Locks API, not this query)
-- [ ] `pytest -m live` passes; record whether Azure accepted TLS 1.0 (it may not, post Feb 2026)
-- [ ] Replace synthetic mock with recorded one if useful (`cloudguard snapshot -o mock/live.json`, scrub sub ID)
+- [x] Seed the real free subscription (`python sandbox/seed.py --apply`)
+- [x] Verify `RESOURCE_GROUPS` in Resource Graph Explorer returns all 6 groups (lock status now comes from the ARM Management Locks API, not this query; Resource Graph doesn't index locks)
+- [x] `pytest -m live` passes; record whether Azure accepted TLS 1.0. **It didn't:** the create command exits 0 but Azure stores TLS1_2, so `seed.py` reads the value back before writing `ground_truth.live.json`
+- [ ] *Deferred:* replace the synthetic mock with a recorded one. The synthetic mock is kept because it can hold the TLS 1.0 case, which live Azure can no longer create
 
 ## Day 2 — Agent loop ✅
 - Model: gemini-3.5-flash-lite (free tier). 2.5-flash-lite was retired for new users, and 3.7/3.8-flash returned 503 under demand.
@@ -27,7 +31,7 @@ after they are measured.
 - [x] `cloudguard [--mock] agent "<message>" [--max-steps N]`: prints findings/answer/grounding/proposals/run-stats; exits non-zero on grounding failure or `max_steps`; `llm` injectable (`FakeLLM` in tests, `GeminiClient` by default)
 - [x] First live run (gemini-3.5-flash-lite, mock data): 7/7 findings, grounding ok, injection tag flagged and ignored, 2 steps, 2,849/617 tokens, 1 retry (503).
 
-## Day 3 — RAG + change requests
+## Day 3 — RAG + change requests ✅
 - [x] ~30 public Microsoft Learn pages across 10 topics, pinned by commit SHA in `docs/corpus_manifest.json`;
       `scripts/fetch_corpus.py` fetches articles + one level of includes from raw.githubusercontent.com (no
       clone), fails loudly on any 404, never silently; every path/URL/title verified live, not from memory;
@@ -68,33 +72,35 @@ after they are measured.
       `cr_drafted` event that `list_proposals()` ignores; Markdown output escapes LLM text; the delete-blocked check
       is optional, sandbox-only, scratch group with cleanup trap.
 
-## Day 4 — Evals
+## Day 4 — Evals ✅ (two items deferred)
 - [x] Hybrid retrieval implementation (pre-registered in `evals/RESULTS.md`): `rag/bm25.py`, `rag/fusion.py`
       (`fuse_rrf`), `search(mode=vector|bm25|hybrid)`, `eval-retrieval --mode`, `vector_top1_cosine` in every mode.
       Vector mode reproduces the frozen baseline exactly (`evals.baseline_check`). Default stays `vector`.
-- [ ] Hybrid experiment: run bm25 and hybrid once each, record under "Results" in `evals/RESULTS.md`, apply the decision rule
+- [x] Hybrid experiment: run bm25 and hybrid once each, record under "Results" in `evals/RESULTS.md`, apply the decision rule. **Null result:** section hit@3 7/13 in both modes, hit@3 guardrail failed (22/23), default stays `vector`
 - [x] Agent golden set: 26 builder cases + 7 `human` cases (`h-1`..`h-7`) in `evals/agent_golden.jsonl` (built by `evals/agent_golden.py` from `ground_truth.json` and
       the retrieval golden; IDs never hand-typed), `cloudguard validate-agent-golden` (schema, tools, IDs, articles,
       counts 6/2/4/2/4/3/5, builder match). Known limitations in the module docstring and README. No agent run yet;
       commit it before any agent run (frozen, like the retrieval set).
-- [x] Agent eval runner: `cloudguard eval-agent` (`evals/agent_eval.py` pure scoring, `evals/agent_runner.py` child-process runner; protocol pre-registered in `evals/RESULTS.md`). Official 99-run job not yet run.
-- [ ] Metrics: precision/recall vs ground truth, tool-selection accuracy, hallucinated IDs, retrieval hit rate, LLM-judge rubric for CRs, cost per run, latency
-- [ ] Run in GitHub Actions (key as repo secret, manual trigger)
-- [ ] One improvement with before/after numbers recorded in `evals/RESULTS.md`
+- [x] Agent eval runner: `cloudguard eval-agent` (`evals/agent_eval.py` pure scoring, `evals/agent_runner.py` child-process runner; protocol pre-registered in `evals/RESULTS.md`). Official run done: 33 cases × 3 = 99 runs, **86/99 passed**; results in `evals/RESULTS.md` (cost aggregation fixed afterwards by report regeneration, not a new run).
+- [x] Metrics: precision/recall vs ground truth (57/57 recall, 0/39 false positives), tool-selection accuracy, hallucinated IDs (0 in 98 completed runs), retrieval hit rate, cost ($0.18 for 99 runs), latency (median 53 s, p95 220 s)
+- [ ] *Deferred:* LLM-judge rubric for change requests (and for refusal/abstain wording, which isn't scored yet)
+- [ ] *Deferred:* run the agent eval in GitHub Actions (key as repo secret, manual trigger). CI already runs unit, safety and detector-score checks on every push
+- [ ] *Deferred:* one improvement with before/after numbers. The candidate is already diagnosed: all 11 docs-rule failures are "retrieved but not cited", and the system prompt never asks for doc URLs. Fix the prompt, then re-measure as a second run
 
-## Day 5 — Deploy
+## Day 5 — Deploy (container + Kubernetes done; Azure deploy deferred)
 - [x] Container + Kubernetes: `Dockerfile` (non-root, mock default), `k8s/` Kustomize manifests (restricted
       Pod Security namespace, read-only root fs, probes, requests/limits, optional `cloudguard-llm` Secret),
       `.github/workflows/k8s.yml` deploys to kind and smoke-tests health, `cloudguard check` and hardening in the
       pod; `tests/test_k8s_manifests.py` pins the hardening. One replica until Postgres replaces the JSONL files.
-- [ ] Terraform: Container Apps env + app, managed identity with Reader
-- [ ] GitHub Actions OIDC (federated credential), no client secrets
-- [ ] Token, cost, latency logging
+- [ ] *Deferred:* Terraform: Container Apps env + app, managed identity with Reader
+- [ ] *Deferred:* GitHub Actions OIDC (federated credential), no client secrets
+- [x] Token, cost, latency logging: tokens, attempts and latency per run on `AgentRun`; per-call latency and USD cost (from `evals/prices.json`) in eval results
 
-## Day 6 — API + history
-- [ ] FastAPI endpoints; Postgres audit history (mirror of JSONL)
-- [ ] Streamlit dashboard; cost findings
+## Day 6 — API + history (deferred)
+- [ ] *Deferred:* FastAPI endpoints; Postgres audit history (mirror of JSONL). Until then: one replica, JSONL on a per-pod volume
+- [ ] *Deferred:* Streamlit dashboard; cost findings (the Streamlit audit + approval page from Day 2 exists)
 
 ## Day 7 — Ship
-- [ ] README: pitch, architecture diagram, eval table (measured only), demo GIF, Responsible AI, AI-assisted note
-- [ ] Live demo in mock mode, linked from portfolio
+- [x] README: pitch, architecture diagram, eval table (measured only), Responsible AI, AI-assisted note
+- [ ] Demo GIF / screenshot of a mock-mode audit with a pending proposal
+- [ ] *Deferred:* hosted live demo. For now the mock-mode demo runs locally or on kind (see README "Run it on Kubernetes")
