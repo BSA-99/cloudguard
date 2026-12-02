@@ -1,0 +1,22 @@
+# Never ship secrets or local state into the image.
+.env
+.env.*
+!.env.example
+audit_log.jsonl
+proposals.jsonl
+ground_truth.live.json
+mock/live*.json
+
+# Not needed at runtime.
+.git
+.github
+.venv
+**/__pycache__
+**/*.pyc
+*.egg-info
+.pytest_cache
+tests
+evals
+sandbox
+scripts
+k8s

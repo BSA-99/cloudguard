@@ -1,0 +1,101 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudguard
+  labels:
+    app.kubernetes.io/name: cloudguard
+spec:
+  # One replica on purpose: audit_log.jsonl and proposals.jsonl live on a per-pod volume, so a
+  # second replica would see a different set of proposals. Scale out after the Day-6 Postgres
+  # audit history replaces the JSONL files.
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cloudguard
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cloudguard
+    spec:
+      # The app never talks to the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cloudguard
+          image: cloudguard:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8501
+          envFrom:
+            - configMapRef:
+                name: cloudguard-config
+          env:
+            - name: CLOUDGUARD_AUDIT_LOG
+              value: /data/audit_log.jsonl
+            - name: CLOUDGUARD_PROPOSALS
+              value: /data/proposals.jsonl
+            # Optional: without it the UI loads and detectors run, but "Run audit" reports that
+            # the LLM call failed. Create it with:
+            #   kubectl -n cloudguard create secret generic cloudguard-llm --from-literal=GEMINI_API_KEY=...
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cloudguard-llm
+                  key: GEMINI_API_KEY
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          # Streamlit takes a few seconds to import; the startup probe holds off liveness until then.
+          startupProbe:
+            httpGet:
+              path: /_stcore/health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
