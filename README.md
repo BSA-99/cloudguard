@@ -13,6 +13,8 @@ which tools to call, explains the results, and can *propose* a fix. It can never
 > every push). Cloud deployment (Terraform, OIDC) and a Postgres history are deliberately
 > deferred; see [Scope](#scope-what-v1-does-and-doesnt-include).
 
+**Demo:** ![Findings with a flagged prompt-injection tag and grounding check](docs/images/demo-findings.png) ![A lock proposal waiting for human approval](docs/images/demo-approval.png)
+
 ## Results (measured, not estimated)
 
 Every number below comes from a committed results file. The eval protocol and decision rules
